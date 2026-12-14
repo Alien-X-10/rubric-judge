@@ -1,0 +1,67 @@
+name: Eval Quality Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "LiteLLM model identifier for evaluation"
+        required: false
+        default: "gpt-4o-mini"
+        type: string
+      min_pass_rate:
+        description: "Minimum required pass rate (0.0 - 1.0)"
+        required: false
+        default: "0.8"
+        type: string
+      max_budget_usd:
+        description: "Maximum cumulative USD spend allowed"
+        required: false
+        default: "0.50"
+        type: string
+
+jobs:
+  eval-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Verify provider API key is configured
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$OPENAI_API_KEY" ] && [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$GEMINI_API_KEY" ]; then
+            echo "Error: OPENAI_API_KEY (or another configured provider key secret) is not set." >&2
+            exit 1
+          fi
+
+      - name: Run rubric-judge evaluation gate
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          uv run rubric-judge eval \
+            --dataset examples/data/pointwise_samples.jsonl \
+            --rubric tone \
+            --model "${{ inputs.model }}" \
+            --min-pass-rate "${{ inputs.min_pass_rate }}" \
+            --max-budget-usd "${{ inputs.max_budget_usd }}" \
+            --output-md eval_report.md
+
+      - name: Append evaluation report to job summary
+        if: always()
+        run: |
+          if [ -f eval_report.md ]; then
+            cat eval_report.md >> "$GITHUB_STEP_SUMMARY"
+          fi

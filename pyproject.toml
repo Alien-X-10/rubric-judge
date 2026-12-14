@@ -1,0 +1,34 @@
+[project]
+name = "rubric-judge"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Pritam Maity", email = "pritammaity071@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "litellm>=1.113.4",
+    "numpy>=2.4.6",
+    "pydantic>=2.14.4",
+    "rich>=15.0.0",
+    "scikit-learn>=1.9.1",
+    "scipy>=1.17.1",
+    "typer>=0.29.3",
+]
+
+[project.scripts]
+rubric-judge = "rubric_judge.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
