@@ -1,6 +1,7 @@
 """Typer and Rich CLI for rubric-based LLM evaluation and calibration."""
 
 import asyncio
+from collections.abc import Sequence
 import json
 from pathlib import Path
 from typing import Any, Literal
@@ -40,9 +41,12 @@ _PRESET_RUBRICS: dict[str, Rubric] = {
 }
 
 
-def _build_client(model: str) -> StructuredLLMClient:
-    """Construct the structured LLM client for the requested model."""
-    return LiteLLMClient(model=model)
+def _build_client(
+    model: str,
+    fallback_models: Sequence[str] | None = None,
+) -> StructuredLLMClient:
+    """Construct the structured LLM client for the requested primary and fallback models."""
+    return LiteLLMClient(model=model, fallback_models=fallback_models)
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -204,6 +208,11 @@ def eval_command(
         help="Built-in preset ('toxicity', 'tone', 'format') or path to a JSON Rubric file.",
     ),
     model: str = typer.Option("gpt-4o-mini", "--model", help="LiteLLM model identifier."),
+    fallback_models: str | None = typer.Option(
+        None,
+        "--fallback-models",
+        help="Optional comma-separated fallback model names tried in order on failure.",
+    ),
     max_concurrency: int = typer.Option(5, "--max-concurrency", min=1, help="Max concurrent LLM calls."),
     max_budget_usd: float | None = typer.Option(
         None, "--max-budget-usd", help="Optional cumulative USD budget limit."
@@ -243,7 +252,16 @@ def eval_command(
         raise typer.Exit(code=1) from exc
 
     telemetry = TelemetryTracker(max_budget_usd=max_budget_usd)
-    client = _build_client(model)
+    parsed_fallbacks = (
+        [item.strip() for item in fallback_models.split(",") if item.strip()]
+        if fallback_models
+        else []
+    )
+    client = (
+        _build_client(model, fallback_models=parsed_fallbacks)
+        if parsed_fallbacks
+        else _build_client(model)
+    )
     deterministic_evaluators = [JsonValidityEvaluator()] if require_json else []
     runner = EvalRunner(
         client=client,

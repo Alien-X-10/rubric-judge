@@ -253,7 +253,20 @@ async def _benchmark_pointwise(
     )
     report = await runner.run(samples, rubric)
     if report.calibration is None:
-        raise RuntimeError(f"Expected human_score calibration data for {config_name}.")
+        sample_errors = [
+            f"{res.sample_id}: {res.error}"
+            for res in report.results
+            if res.error is not None
+        ]
+        if sample_errors:
+            detail = "; ".join(sample_errors[:3])
+        elif report.budget_exceeded:
+            detail = "budget exceeded before any calibrated sample completed"
+        else:
+            detail = "no evaluated verdicts with human_score"
+        raise RuntimeError(
+            f"Expected human_score calibration data for {config_name} ({detail})."
+        )
 
     n_evals = max(1, report.total_samples)
     return BenchmarkRow(
@@ -279,6 +292,7 @@ async def _benchmark_pairwise(
 
     verdicts: list[PairwiseVerdict] = []
     human_winners: list[Literal["A", "B", "TIE"]] = []
+    failure_exc: Exception | None = None
 
     for sample in samples:
         try:
@@ -289,13 +303,27 @@ async def _benchmark_pairwise(
                 rubric=rubric,
                 reference_context=sample.reference_context,
             )
-        except BudgetExceededError:
+        except BudgetExceededError as exc:
+            failure_exc = exc
             break
+        except Exception as exc:
+            raise RuntimeError(
+                f"Pairwise benchmark failed for {config_name} on sample {sample.id}: {exc}"
+            ) from exc
         verdicts.append(verdict)
         human_winners.append(sample.human_winner)
 
+    if not verdicts:
+        detail = str(failure_exc) if failure_exc is not None else "no samples evaluated"
+        raise RuntimeError(f"Pairwise benchmark produced no verdicts for {config_name}: {detail}")
+
     consistency = compute_position_consistency(verdicts)
-    calibration = evaluate_pairwise_calibration(human_winners, verdicts, exclude_inconsistent=True)
+    try:
+        calibration = evaluate_pairwise_calibration(
+            human_winners, verdicts, exclude_inconsistent=True
+        )
+    except ValueError as exc:
+        raise RuntimeError(f"Pairwise calibration failed for {config_name}: {exc}") from exc
     summary = telemetry.summary()
     n_evals = max(1, len(verdicts))
 
@@ -315,6 +343,7 @@ async def run_benchmark(
     mode: Literal["mock", "live"],
     models: Sequence[str],
     max_budget_usd: float,
+    fallback_models: Sequence[str] | None = None,
 ) -> list[BenchmarkRow]:
     """Execute pointwise and pairwise benchmark configurations and collect comparison rows."""
     pointwise_samples = load_pointwise_samples()
@@ -352,10 +381,10 @@ async def run_benchmark(
         return rows
 
     for model_name in models:
-        client = LiteLLMClient(model=model_name)
+        client = LiteLLMClient(model=model_name, fallback_models=fallback_models)
         rows.append(
             await _benchmark_pointwise(
-                f"{model_name} | Pointwise Unanchored",
+                f"{model_name} \u2014 Pointwise Unanchored",
                 pointwise_samples,
                 UNANCHORED_RUBRIC,
                 client,
@@ -364,7 +393,7 @@ async def run_benchmark(
         )
         rows.append(
             await _benchmark_pointwise(
-                f"{model_name} | Pointwise Anchored",
+                f"{model_name} \u2014 Pointwise Anchored",
                 pointwise_samples,
                 ANCHORED_RUBRIC,
                 client,
@@ -373,7 +402,7 @@ async def run_benchmark(
         )
         rows.append(
             await _benchmark_pairwise(
-                f"{model_name} | Pairwise Swap-Corrected",
+                f"{model_name} \u2014 Pairwise Swap-Corrected",
                 pairwise_samples,
                 ANCHORED_RUBRIC,
                 client,
@@ -409,8 +438,8 @@ def render_markdown_report(rows: Sequence[BenchmarkRow], *, mode: Literal["mock"
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in rows:
-        formatted = _format_row(row)
-        lines.append(f"| {' | '.join(formatted)} |")
+        escaped_cells = [cell.replace("|", "\\|") for cell in _format_row(row)]
+        lines.append(f"| {' | '.join(escaped_cells)} |")
     return "\n".join(lines)
 
 
@@ -454,6 +483,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Comma-separated model names for --mode live (e.g., gpt-4o-mini,gemini-2.5-flash).",
     )
     parser.add_argument(
+        "--fallback-models",
+        default=None,
+        help="Optional comma-separated fallback model names tried in order on failure.",
+    )
+    parser.add_argument(
         "--max-budget-usd",
         type=float,
         default=1.0,
@@ -475,6 +509,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parse_args(argv)
     models = [item.strip() for item in args.models.split(",") if item.strip()]
+    fallback_models = (
+        [item.strip() for item in args.fallback_models.split(",") if item.strip()]
+        if args.fallback_models
+        else []
+    )
     if args.mode == "live" and not models:
         raise ValueError("--models must contain at least one model name in live mode.")
 
@@ -483,6 +522,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode=args.mode,
             models=models,
             max_budget_usd=args.max_budget_usd,
+            fallback_models=fallback_models,
         )
     )
     render_rich_table(rows, mode=args.mode)

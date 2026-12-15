@@ -179,3 +179,187 @@ async def test_litellm_client_raises_on_invalid_json_or_empty_choices(
     monkeypatch.setattr(litellm, "acompletion", AsyncMock(return_value=empty_resp))
     with pytest.raises(ValueError, match="no choices"):
         await client.generate_structured("sys", "usr", PointwiseVerdict)
+
+
+@pytest.mark.asyncio
+async def test_litellm_client_primary_succeeds_without_touching_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ok_resp = SimpleNamespace(
+        model=None,
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content='{"step_by_step_reasoning": "Primary ok.", "score": 5, "confidence": "high"}',
+                    parsed=None,
+                )
+            )
+        ],
+        usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20),
+    )
+    called_models: list[str] = []
+
+    async def fake_acompletion(**kwargs):
+        called_models.append(kwargs["model"])
+        return ok_resp
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(
+        model="gpt-4o-mini",
+        fallback_models=["gemini/gemini-3.1-flash-lite", "gemini/gemini-2.5-flash"],
+    )
+    verdict, usage = await client.generate_structured("sys", "usr", PointwiseVerdict)
+
+    assert verdict.score == 5
+    assert called_models == ["gpt-4o-mini"]
+    assert usage.model == "gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+async def test_litellm_client_falls_back_through_chain_and_records_winning_model(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    called_models: list[str] = []
+
+    async def fake_acompletion(**kwargs):
+        model_name = kwargs["model"]
+        called_models.append(model_name)
+        if model_name == "gpt-4o-mini":
+            raise litellm_exceptions.AuthenticationError(
+                "missing openai key", llm_provider="openai", model=model_name
+            )
+        if model_name == "gemini/gemini-3.1-flash-lite":
+            raise litellm_exceptions.RateLimitError(
+                "quota exceeded", llm_provider="gemini", model=model_name
+            )
+        return SimpleNamespace(
+            model=None,
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"step_by_step_reasoning": "3rd model succeeded.", "score": 4, "confidence": "medium"}',
+                        parsed=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=200, completion_tokens=50),
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    client = LiteLLMClient(
+        model="gpt-4o-mini",
+        fallback_models=[
+            "gpt-4o-mini",  # duplicate should be deduplicated
+            "gemini/gemini-3.1-flash-lite",
+            "gemini/gemini-2.5-flash",
+        ],
+        max_retries=1,
+        base_delay=0.01,
+    )
+
+    with caplog.at_level("WARNING"):
+        verdict, usage = await client.generate_structured("sys", "usr", PointwiseVerdict)
+
+    assert verdict.score == 4
+    # Primary fails fast (1 call), 2nd fails after 1 retry (2 calls), 3rd succeeds (1 call)
+    assert called_models == [
+        "gpt-4o-mini",
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-2.5-flash",
+    ]
+    assert usage.model == "gemini/gemini-2.5-flash"
+    assert "falling back to 'gemini/gemini-3.1-flash-lite'" in caplog.text
+    assert "falling back to 'gemini/gemini-2.5-flash'" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_litellm_client_second_model_fallback_records_exact_model_for_telemetry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_acompletion(**kwargs):
+        if kwargs["model"] == "gpt-4o-mini":
+            raise litellm_exceptions.NotFoundError(
+                "not found", llm_provider="openai", model="gpt-4o-mini"
+            )
+        return SimpleNamespace(
+            model=None,
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"step_by_step_reasoning": "2nd model ok.", "score": 5, "confidence": "high"}',
+                        parsed=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=1_000_000, completion_tokens=0),
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    client = LiteLLMClient(
+        model="gpt-4o-mini",
+        fallback_models=["gemini/gemini-3.1-flash-lite", "gemini/gemini-2.5-flash"],
+    )
+    verdict, usage = await client.generate_structured("sys", "usr", PointwiseVerdict)
+
+    assert verdict.score == 5
+    assert usage.model == "gemini/gemini-3.1-flash-lite"
+
+
+@pytest.mark.asyncio
+async def test_litellm_client_exhausting_all_fallback_models_lists_attempted_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_acompletion(**kwargs):
+        raise litellm_exceptions.APIConnectionError(
+            f"failed {kwargs['model']}", llm_provider="litellm", model=kwargs["model"]
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    client = LiteLLMClient(
+        model="gpt-4o-mini",
+        fallback_models=["gemini/gemini-3.1-flash-lite", "gemini/gemini-2.5-flash"],
+        max_retries=0,
+    )
+
+    with pytest.raises(litellm_exceptions.APIConnectionError) as exc_info:
+        await client.generate_structured("sys", "usr", PointwiseVerdict)
+
+    message = str(exc_info.value)
+    assert "gpt-4o-mini" in message
+    assert "gemini/gemini-3.1-flash-lite" in message
+    assert "gemini/gemini-2.5-flash" in message
+
+
+@pytest.mark.asyncio
+async def test_litellm_client_passes_drop_params_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response = SimpleNamespace(
+        model="gemini/gemini-3.5-flash-lite",
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content='{"step_by_step_reasoning": "Handled unsupported params cleanly.", "score": 4, "confidence": "high"}',
+                    parsed=None,
+                )
+            )
+        ],
+        usage=SimpleNamespace(prompt_tokens=50, completion_tokens=15),
+    )
+    mock_acompletion = AsyncMock(return_value=response)
+    monkeypatch.setattr(litellm, "acompletion", mock_acompletion)
+
+    client = LiteLLMClient(model="gemini/gemini-3.5-flash-lite")
+    verdict, usage = await client.generate_structured("sys", "usr", PointwiseVerdict)
+
+    assert verdict.score == 4
+    assert usage.model == "gemini/gemini-3.5-flash-lite"
+    assert mock_acompletion.await_args.kwargs["drop_params"] is True

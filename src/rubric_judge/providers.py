@@ -1,6 +1,8 @@
 """Async LLM provider protocol and LiteLLM structured-output adapter."""
 
 import asyncio
+from collections.abc import Sequence
+import logging
 import time
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
@@ -9,6 +11,8 @@ from litellm import exceptions as litellm_exceptions
 from pydantic import BaseModel, ValidationError
 
 from rubric_judge.schemas import UsageMetadata
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -95,10 +99,10 @@ def _parse_structured_response(response: Any, response_model: type[T]) -> T:
     raise TypeError(f"Unsupported LLM response content type: {type(content).__name__}")
 
 
-def _build_usage_metadata(response: Any, default_model: str, latency_ms: float) -> UsageMetadata:
+def _build_usage_metadata(response: Any, active_model: str, latency_ms: float) -> UsageMetadata:
     """Extract token counts and latency into a strict ``UsageMetadata`` payload."""
     raw_model = getattr(response, "model", None)
-    model_name = raw_model if isinstance(raw_model, str) and raw_model else default_model
+    model_name = raw_model if isinstance(raw_model, str) and raw_model else active_model
     usage = getattr(response, "usage", None)
     input_tokens = _read_non_negative_int(usage, "prompt_tokens", "input_tokens")
     output_tokens = _read_non_negative_int(usage, "completion_tokens", "output_tokens")
@@ -110,6 +114,24 @@ def _build_usage_metadata(response: Any, default_model: str, latency_ms: float) 
     )
 
 
+def _attach_chain_context(exc: Exception, candidates: Sequence[str]) -> None:
+    """Attach attempted fallback model context to ``exc`` before re-raising."""
+    note = f"All candidate models failed in order: {', '.join(candidates)}"
+    exc.add_note(note)
+    if len(candidates) > 1:
+        raw_message = getattr(exc, "message", None)
+        if isinstance(raw_message, str):
+            try:
+                setattr(exc, "message", f"{raw_message} ({note})")
+            except (AttributeError, TypeError):
+                pass
+        if exc.args and isinstance(exc.args[0], str):
+            try:
+                exc.args = (f"{exc.args[0]} ({note})", *exc.args[1:])
+            except (AttributeError, TypeError):
+                pass
+
+
 class LiteLLMClient:
     """Async structured-output LLM adapter backed by ``litellm.acompletion``."""
 
@@ -117,6 +139,7 @@ class LiteLLMClient:
         self,
         model: str = "gpt-4o-mini",
         *,
+        fallback_models: Sequence[str] | None = None,
         temperature: float = 0.0,
         max_retries: int = 3,
         base_delay: float = 1.0,
@@ -134,6 +157,7 @@ class LiteLLMClient:
             raise ValueError("max_delay must be >= 0.0.")
 
         self.model = model
+        self.fallback_models = list(fallback_models) if fallback_models else []
         self.temperature = temperature
         self.max_retries = max_retries
         self.base_delay = base_delay
@@ -142,6 +166,10 @@ class LiteLLMClient:
         self.api_key = api_key
         self.api_base = api_base
         self._extra_kwargs = dict(litellm_kwargs)
+
+    def _candidate_models(self) -> list[str]:
+        """Return deduplicated ordered list of primary and fallback models."""
+        return list(dict.fromkeys(m for m in [self.model, *self.fallback_models] if m))
 
     async def _call_with_retry(self, request_kwargs: dict[str, Any]) -> Any:
         """Invoke ``litellm.acompletion`` with exponential backoff on transient failures."""
@@ -164,27 +192,52 @@ class LiteLLMClient:
         response_model: type[T],
     ) -> tuple[T, UsageMetadata]:
         """Generate and validate a structured Pydantic verdict alongside usage telemetry."""
-        request_kwargs: dict[str, Any] = {
+        candidates = self._candidate_models()
+        base_kwargs: dict[str, Any] = {
             **self._extra_kwargs,
-            "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "response_format": response_model,
             "temperature": self.temperature,
+            "drop_params": True,
         }
         if self.timeout is not None:
-            request_kwargs["timeout"] = self.timeout
+            base_kwargs["timeout"] = self.timeout
         if self.api_key is not None:
-            request_kwargs["api_key"] = self.api_key
+            base_kwargs["api_key"] = self.api_key
         if self.api_base is not None:
-            request_kwargs["api_base"] = self.api_base
+            base_kwargs["api_base"] = self.api_base
 
+        last_exc: Exception | None = None
         start = time.perf_counter()
-        response = await self._call_with_retry(request_kwargs)
-        latency_ms = (time.perf_counter() - start) * 1000.0
 
-        parsed = _parse_structured_response(response, response_model)
-        usage = _build_usage_metadata(response, self.model, latency_ms)
-        return parsed, usage
+        for idx, candidate_model in enumerate(candidates):
+            request_kwargs = {**base_kwargs, "model": candidate_model}
+            try:
+                response = await self._call_with_retry(request_kwargs)
+                parsed = _parse_structured_response(response, response_model)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(candidates):
+                    next_model = candidates[idx + 1]
+                    logger.warning(
+                        "Model %r failed (%s: %s); falling back to %r.",
+                        candidate_model,
+                        type(exc).__name__,
+                        exc,
+                        next_model,
+                    )
+                continue
+
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            usage = _build_usage_metadata(response, candidate_model, latency_ms)
+            return parsed, usage
+
+        if last_exc is None:
+            raise ValueError("No candidate models configured for LiteLLMClient.")
+        _attach_chain_context(last_exc, candidates)
+        raise last_exc

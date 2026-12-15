@@ -122,11 +122,12 @@ print(f"QWK={cal.quadratic_weighted_kappa:.3f} ({cal.interpretation}), bias={cal
 ### CLI Usage
 
 ```bash
-# Run dataset evaluation with deterministic JSON gate, budget cap, and CI pass-rate threshold
+# Run dataset evaluation with deterministic JSON gate, fallback chain, budget cap, and CI threshold
 uv run rubric-judge eval \
   --dataset examples/data/pointwise_samples.jsonl \
   --rubric tone \
   --model gpt-4o-mini \
+  --fallback-models gemini/gemini-3.1-flash-lite,gemini/gemini-2.5-flash \
   --max-budget-usd 0.50 \
   --min-pass-rate 0.8 \
   --output-md eval_report.md
@@ -143,6 +144,31 @@ uv run rubric-judge calibrate \
 
 ## Benchmark Results
 
+### Live Benchmark Results (Gemini 3.5 Flash-Lite → 3.1 Flash-Lite Fallback)
+
+Evaluated live against `examples/data/pointwise_samples.jsonl` (12 samples) and `examples/data/pairwise_samples.jsonl` (10 pairs) with automatic fallback via `--fallback-models`:
+
+```bash
+uv run python examples/benchmark_judges.py \
+  --mode live \
+  --models gemini/gemini-3.5-flash-lite \
+  --fallback-models gemini/gemini-3.1-flash-lite,gemini/gemini-2.5-flash \
+  --max-budget-usd 1.0
+```
+
+| Judge Config | QWK | Cohen's κ | Mean Bias | Position-Flip Rate | p95 Latency (ms) | Est. Cost / 1k Evals (USD) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| gemini/gemini-3.5-flash-lite — Pointwise Unanchored | 0.8615 | 0.3739 | -0.2500 | N/A | 6207.20 | $0.3642 |
+| gemini/gemini-3.5-flash-lite — Pointwise Anchored | 0.9455 | 0.6842 | +0.0833 | N/A | 16632.26 | $0.3383 |
+| gemini/gemini-3.5-flash-lite — Pairwise Swap-Corrected | N/A | 1.0000 | N/A | 10.0% | 11622.28 | $0.6623 |
+
+**Key Empirical Findings**
+- **Anchored Rubrics Nearly Double Exact-Score Agreement**: Adding 1–5 `CriterionAnchor` definitions jumped unweighted Cohen's κ from `0.3739` to `0.6842` (QWK `0.8615` → `0.9455`) and reduced absolute bias from `-0.2500` to `+0.0833`.
+- **Swap Verification Catches Live Position Bias**: Running `(A, B)` and `(B, A)` concurrently flagged `10.0%` of pairwise comparisons as `POSITION_BIAS_INCONSISTENT`, achieving `1.0000` Cohen's κ across the remaining consistent verdicts.
+- **Zero-Interruption Rate-Limit Failover**: Under the 15 RPM free-tier cap, `--fallback-models` automatically routed rate-limited calls from `gemini-3.5-flash-lite` to `gemini-3.1-flash-lite` while attributing exact per-model USD costs in `TelemetryTracker`.
+
+### Simulated Mock Benchmark
+
 Run the included benchmark script in simulated mock mode (zero API keys required):
 
 ```bash
@@ -157,10 +183,10 @@ Simulated output from `uv run python examples/benchmark_judges.py --mode mock` o
 | Pointwise Anchored (Mock) | 0.9804 | 0.8947 | +0.0833 | N/A | 61.50 | $0.1290 |
 | Pairwise Swap-Corrected (Mock) | N/A | 1.0000 | N/A | 20.0% | 61.00 | $0.3060 |
 
-To benchmark live models with a hard spend cap:
+To benchmark live models with a hard spend cap and fallback chain:
 
 ```bash
-uv run python examples/benchmark_judges.py --mode live --models gpt-4o-mini,gemini-2.5-flash --max-budget-usd 1.0
+uv run python examples/benchmark_judges.py --mode live --models gpt-4o-mini,gemini/gemini-2.5-flash --fallback-models gemini/gemini-3.1-flash-lite --max-budget-usd 1.0
 ```
 
 ---

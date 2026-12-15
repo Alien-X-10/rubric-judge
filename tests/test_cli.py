@@ -367,3 +367,41 @@ def test_cli_invalid_jsonl_and_missing_files_fail_cleanly(tmp_path: Path) -> Non
     )
     assert res_no_file.exit_code == 1
     assert "not found" in res_no_file.output.lower()
+
+
+def test_cli_eval_passes_fallback_models_to_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset = _write_jsonl(
+        tmp_path / "samples.jsonl",
+        [{"id": "s1", "prompt": "p1", "response": "Polite response"}],
+    )
+    captured: list[tuple[str, list[str] | None]] = []
+    mock_client = MockCLIClient()
+
+    def fake_build_client(model: str, fallback_models=None):
+        captured.append((model, list(fallback_models) if fallback_models else None))
+        return mock_client
+
+    monkeypatch.setattr(cli_module, "_build_client", fake_build_client)
+
+    result = runner.invoke(
+        cli_module.app,
+        [
+            "eval",
+            "--dataset",
+            str(dataset),
+            "--rubric",
+            "tone",
+            "--model",
+            "gpt-4o-mini",
+            "--fallback-models",
+            "gemini/gemini-3.1-flash-lite, gemini/gemini-2.5-flash",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert captured == [
+        ("gpt-4o-mini", ["gemini/gemini-3.1-flash-lite", "gemini/gemini-2.5-flash"])
+    ]

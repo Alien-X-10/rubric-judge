@@ -18,13 +18,46 @@ def test_default_pricing_table_contains_expected_models() -> None:
         "gpt-4o",
         "claude-3-5-sonnet",
         "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
         "gemini-2.5-pro",
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
     }
     assert expected.issubset(DEFAULT_PRICING_PER_1M.keys())
     for model in expected:
         rates = DEFAULT_PRICING_PER_1M[model]
         assert isinstance(rates["input"], float)
         assert isinstance(rates["output"], float)
+
+
+@pytest.mark.parametrize(
+    ("model", "input_tokens", "output_tokens", "expected_cost"),
+    [
+        ("gemini-2.5-flash-lite", 1_000_000, 500_000, 0.10 + 0.20),
+        ("gemini/gemini-2.5-flash-lite", 500_000, 250_000, 0.05 + 0.10),
+        ("gemini-3.1-flash-lite", 1_000_000, 500_000, 0.25 + 0.75),
+        ("gemini/gemini-3.1-flash-lite", 400_000, 200_000, 0.10 + 0.30),
+        ("gemini-3.5-flash-lite", 1_000_000, 400_000, 0.30 + 1.00),
+        ("gemini/gemini-3.5-flash-lite", 500_000, 200_000, 0.15 + 0.50),
+    ],
+)
+def test_gemini_flash_lite_models_cost_calculation(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    expected_cost: float,
+) -> None:
+    tracker = TelemetryTracker()
+    cost = tracker.record(
+        UsageMetadata(
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            latency_ms=45.0,
+        )
+    )
+    assert cost == pytest.approx(expected_cost)
+    assert tracker.total_cost_usd == pytest.approx(expected_cost)
 
 
 def test_record_calculates_exact_and_suffix_matched_usd_costs() -> None:
